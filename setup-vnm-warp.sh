@@ -78,14 +78,29 @@ if [[ -z "$AWG_IF" ]] && command -v awg >/dev/null 2>&1; then
   AWG_IF="$(awg show interfaces 2>/dev/null | awk '{print $1; exit}' || true)"
 fi
 [[ -n "$AWG_IF" ]] || AWG_IF="$(ip -o link | awk -F': ' '$2 ~ /^awg/ {sub(/@.*/,"",$2); print $2; exit}')"
-AWG_IP=""
-[[ -n "$AWG_IF" ]] && AWG_IP="$(ip -4 -o addr show dev "$AWG_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+AWG_IP=""; AWG_CT=""; AWG_NET=""
+if [[ -z "$AWG_IF" ]] && command -v docker >/dev/null 2>&1; then
+  # AmneziaWG в Docker: клиентский трафик выходит с хоста через docker-мост контейнера
+  AWG_CT="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -Ei 'awg|amnezia.*wg' | head -1 || true)"
+  if [[ -n "$AWG_CT" ]]; then
+    read -r AWG_NET AWG_IP < <(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.Gateway}}{{"\n"}}{{end}}' "$AWG_CT" 2>/dev/null \
+      | awk 'NF==2 {print; exit}') || true
+    [[ -n "${AWG_IP:-}" ]] && AWG_IF="$(ip -o -4 addr show | awk -v g="$AWG_IP" 'index($4, g"/")==1 {print $2; exit}')"
+  fi
+fi
+if [[ -n "$AWG_IF" && -z "$AWG_IP" ]]; then
+  AWG_IP="$(ip -4 -o addr show dev "$AWG_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1 || true)"
+fi
 
 log "Интерфейс:   $IF_DEF   IPv4: ${IP4:-нет} (публичный: ${PUB4:-?})"
 log "IPv6:        $([[ $HAS6 -eq 1 ]] && echo "есть ($IP6)" || echo "нет")"
 log "SSH:         порт $SSH_PORT, ваш IP: ${SSH_CLIENT_IP:-не определён}"
-log "AmneziaWG:   ${AWG_IF:-НЕ НАЙДЕН} ${AWG_IP:+($AWG_IP)}"
-[[ -n "$AWG_IF" ]] || warn "AWG-интерфейс не найден: IPv6-защита и DNS-редирект будут пропущены. Укажите --awg-if=ИМЯ."
+if [[ -n "$AWG_CT" ]]; then
+  log "AmneziaWG:   Docker, контейнер $AWG_CT, сеть ${AWG_NET:-?}, мост ${AWG_IF:-?} ${AWG_IP:+($AWG_IP)}"
+else
+  log "AmneziaWG:   ${AWG_IF:-НЕ НАЙДЕН} ${AWG_IP:+($AWG_IP)}"
+fi
+[[ -n "$AWG_IF" ]] || warn "AWG не найден (ни на хосте, ни в Docker): IPv6-защита и DNS-редирект будут пропущены. Укажите --awg-if=ИМЯ (для Docker — имя моста br-xxxx)."
 [[ -n "$SSH_CLIENT_IP" ]] || warn "Ваш SSH-IP не определён (запуск через sudo/su?). Он не попадёт в exempt — будьте осторожны."
 
 # ---------------------------------------------------------------- Go
@@ -288,6 +303,24 @@ vnm egress enforce -auto-rollback 10m
 sleep 8
 
 warp_on() { curl -4fsS --max-time 8 "$TRACE_URL" 2>/dev/null | grep -q '^warp=on'; }
+
+# Тест «как клиент»: одноразовый контейнер в той же docker-сети, что и AmneziaWG.
+# Его трафик идёт через мост и FORWARD, как трафик клиентов VPN. DNS 1.1.1.1 уходит
+# с моста и перехватывается редиректом на резолвер vnm.
+CLIENT_TEST=0
+if [[ -n "$AWG_NET" ]]; then
+  if docker pull -q curlimages/curl:latest >/dev/null 2>&1; then
+    CLIENT_TEST=1
+  else
+    warn "Не удалось скачать curlimages/curl — проверка «как клиент» будет пропущена."
+  fi
+fi
+client_curl() { docker run --rm --network "$AWG_NET" --dns 1.1.1.1 curlimages/curl:latest "$@"; }
+probe() {  # probe URL: идём как клиент (если можем), иначе с хоста
+  if [[ $CLIENT_TEST -eq 1 ]]; then client_curl -4fsS --max-time 10 -o /dev/null "$1" >/dev/null 2>&1
+  else curl -4fsS --max-time 8 -o /dev/null "$1" >/dev/null 2>&1; fi
+}
+client_warp_on() { client_curl -4fsS --max-time 10 "$TRACE_URL" 2>/dev/null | grep -q '^warp=on'; }
 ok=0
 for _ in 1 2 3 4 5; do if warp_on; then ok=1; break; fi; sleep 4; done
 if [[ $ok -ne 1 ]]; then
@@ -295,6 +328,15 @@ if [[ $ok -ne 1 ]]; then
   die "С сервера не вижу warp=on. Откатил egress в прежний режим (observe — всё идёт напрямую!). Смотрите: vnm status; vnm doctor; journalctl -u vnm-agent"
 fi
 log "Трафик сервера идёт через WARP (warp=on)"
+if [[ $CLIENT_TEST -eq 1 ]]; then
+  ok=0
+  for _ in 1 2 3; do if client_warp_on; then ok=1; break; fi; sleep 4; done
+  if [[ $ok -ne 1 ]]; then
+    vnm egress rollback || true
+    die "Трафик из docker-сети $AWG_NET НЕ идёт через WARP (клиенты VPN остались бы с IP VPS). Откатил egress (observe). Пришлите вывод: vnm status; vnm doctor; nft list ruleset | head -100"
+  fi
+  log "Трафик из docker-сети AmneziaWG (как клиенты VPN) идёт через WARP"
+fi
 
 # ---------------------------------------------------------------- Тест kill-switch (опционально)
 if [[ $TEST_KS -eq 1 ]]; then
@@ -304,12 +346,12 @@ if [[ $TEST_KS -eq 1 ]]; then
   else
     log "Kill-switch тест: кладу $WARP_IF на 10 секунд"
     ip link set "$WARP_IF" down; sleep 4
-    if curl -4fsS --max-time 6 "$TRACE_URL" >/dev/null 2>&1; then
+    if probe "$TRACE_URL"; then
       warn "УТЕЧКА: неизбранный адрес доступен напрямую при упавшем WARP!"
     else
       log "OK: неизбранный адрес закрыт при упавшем WARP"
     fi
-    if curl -4fsS --max-time 8 -o /dev/null https://github.com; then
+    if probe https://github.com; then
       log "OK: избранный (github.com) доступен напрямую"
     else
       warn "Избранный github.com недоступен при упавшем WARP"
