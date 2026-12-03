@@ -118,15 +118,29 @@ log "vnm: $(vnm version 2>&1 | head -1)"
 
 # ---------------------------------------------------------------- Базовый конфиг (observe)
 mkdir -p /etc/vnm
-if [[ ! -f "$CFG" ]]; then cp "$SRC_DIR/configs/vnm.yaml" "$CFG"; fi
-cp -a "$CFG" "$CFG.orig.$(date +%s)"
+# Всегда стартуем от штатного конфига из репозитория (старый сохраняем в бэкап)
+if [[ -f "$CFG" ]]; then cp -a "$CFG" "$CFG.orig.$(date +%s)"; fi
+cp -f "$SRC_DIR/configs/vnm.yaml" "$CFG"
 
 # Python-патчер конфига. stage=base: только mode=observe. stage=policy: избранные + catch-all.
 PATCHER="$(mktemp)"
 cat >"$PATCHER" <<'PY'
-import os, sys, yaml
+import os, re, sys, yaml
 path, stage = sys.argv[1], sys.argv[2]
-cfg = yaml.safe_load(open(path)) or {}
+
+# PyYAML понимает YAML 1.1: off/no/on/yes превращаются в булевы значения
+# (mode: off -> false, страна "no" -> False). vnm этого не прощает.
+# Оставляем булевыми только true/false, остальное остаётся строками.
+class Loader(yaml.SafeLoader):
+    pass
+Loader.yaml_implicit_resolvers = {
+    k: [(t, r) for t, r in v if t != "tag:yaml.org,2002:bool"]
+    for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+Loader.add_implicit_resolver("tag:yaml.org,2002:bool",
+                             re.compile(r"^(?:true|True|false|False)$"), list("tTfF"))
+
+cfg = yaml.load(open(path), Loader=Loader) or {}
 cfg["mode"] = "observe"
 if stage == "policy":
     fav_suffix = """
