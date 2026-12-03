@@ -137,11 +137,17 @@ mkdir -p /etc/vnm
 if [[ -f "$CFG" ]]; then cp -a "$CFG" "$CFG.orig.$(date +%s)"; fi
 cp -f "$SRC_DIR/configs/vnm.yaml" "$CFG"
 
-# Python-патчер конфига. stage=base: только mode=observe. stage=policy: избранные + catch-all.
+# Python-патчер конфига (схема lists/policy — по configs/vnm.yaml и README vnm).
+# stage=base: только mode=observe. stage=policy VARIANT: избранные -> direct, остальное -> WARP.
+# VARIANT 1: geosite/geoip + 0.0.0.0/0; 2: geosite/geoip + две половины IPv4;
+#         3: только явные домены + 0.0.0.0/0; 4: только явные домены + две половины.
 PATCHER="$(mktemp)"
 cat >"$PATCHER" <<'PY'
 import os, re, sys, yaml
 path, stage = sys.argv[1], sys.argv[2]
+variant = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+use_geo = variant in (1, 2)
+halves = variant in (2, 4)
 
 # PyYAML понимает YAML 1.1: off/no/on/yes превращаются в булевы значения
 # (mode: off -> false, страна "no" -> False). vnm этого не прощает.
@@ -157,15 +163,16 @@ Loader.add_implicit_resolver("tag:yaml.org,2002:bool",
 
 cfg = yaml.load(open(path), Loader=Loader) or {}
 cfg["mode"] = "observe"
+
 if stage == "policy":
     fav_suffix = """
-        youtube.com youtu.be youtube-nocookie.com googlevideo.com ytimg.com ggpht.com youtubei.googleapis.com
+        youtube.com youtu.be youtube-nocookie.com googlevideo.com ytimg.com ggpht.com
         instagram.com cdninstagram.com igcdn.com
         facebook.com fb.com fbcdn.net fbsbx.com facebook.net messenger.com meta.com fb.me
         whatsapp.com whatsapp.net wa.me
         telegram.org telegram.me t.me telegra.ph telesco.pe tdesktop.com cdn-telegram.org
-        twitter.com x.com t.co twimg.com abs.twimg.com pbs.twimg.com
-        spotify.com scdn.co spotifycdn.com spotify.design
+        twitter.com x.com t.co twimg.com
+        spotify.com scdn.co spotifycdn.com
         chatgpt.com openai.com oaistatic.com oaiusercontent.com
         claude.ai anthropic.com claudeusercontent.com
         github.com githubusercontent.com githubassets.com github.io githubapp.com ghcr.io
@@ -176,22 +183,48 @@ if stage == "policy":
         149.154.160.0/20 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22
         91.108.20.0/22 91.108.56.0/22 91.105.192.0/23 95.161.64.0/20 185.76.151.0/24
     """.split()
-    cfg["lists"] = {
-        "fav_suffix": {"suffix": fav_suffix},
-        "fav_ip":     {"extra_cidr": tg_cidr},
-        "all_v4":     {"extra_cidr": ["0.0.0.0/0"]},
-    }
-    cfg["policy"] = [
-        {"lists": ["fav_suffix", "fav_ip"], "action": "direct"},
-        {"lists": ["all_v4"], "action": "exit:warp", "fallback": "block"},
+    # Локальные сети (docker-мосты, amnezia-dns) и конечные точки WARP не должны попасть в catch-all
+    local_cidr = """
+        10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16
+        127.0.0.0/8 224.0.0.0/4 240.0.0.0/4
+        162.159.192.0/24 162.159.193.0/24 162.159.195.0/24
+    """.split()
+
+    lists = [
+        {"name": "local_net",  "extra_cidr": local_cidr},
+        {"name": "fav_suffix", "suffix": fav_suffix},
+        {"name": "fav_cidr",   "extra_cidr": tg_cidr},
     ]
+    rule1 = ["local_net", "fav_suffix", "fav_cidr"]
+    if use_geo:
+        lists.append({"name": "fav_domain", "domain": [
+            "geosite:youtube", "geosite:instagram", "geosite:telegram", "geosite:whatsapp",
+            "geosite:facebook", "geosite:twitter", "geosite:spotify", "geosite:openai",
+            "geosite:github"]})
+        lists.append({"name": "fav_ip",
+                      "ip": ["geoip:telegram", "geoip:facebook", "geoip:twitter"],
+                      "bounds": {"min": 5, "max": 50000, "max_change": 0.9}})
+        rule1 += ["fav_domain", "fav_ip"]
+    lists.append({"name": "catch_all",
+                  "extra_cidr": ["0.0.0.0/1", "128.0.0.0/1"] if halves else ["0.0.0.0/0"]})
+
+    # Списки guard оставляем как в штатном конфиге (guard выключен, но правила на них ссылаются)
+    keep = [l for l in (cfg.get("lists") or [])
+            if isinstance(l, dict) and l.get("name") in ("antiscanner", "skipa", "gov_networks")]
+    cfg["lists"] = lists + keep
+    cfg["policy"] = [
+        {"lists": rule1, "action": "direct"},
+        {"lists": ["catch_all"], "action": "exit:warp", "fallback": "block"},
+    ]
+
     ex = cfg.get("exempt") or []
     if not isinstance(ex, list):
         sys.exit("exempt в конфиге не список — схема отличается от ожидаемой")
     ex = [e for e in ex if not str(e).startswith("203.0.113.")]
     for ip in os.environ.get("EXEMPT_IPS", "").split():
-        if ip not in ex:
-            ex.append(ip)
+        cidr = ip if "/" in ip else ip + "/32"
+        if cidr not in ex:
+            ex.append(cidr)
     cfg["exempt"] = ex
 yaml.safe_dump(cfg, open(path, "w"), allow_unicode=True, sort_keys=False)
 PY
@@ -210,19 +243,33 @@ systemctl enable --now vnm-agent vnm-dns >/dev/null 2>&1 || true
 # ---------------------------------------------------------------- Политика
 log "Записываю политику: избранные -> direct, остальное -> WARP, fallback: block"
 cp -a "$CFG" "$CFG.base"
-EXEMPT_IPS="${SSH_CLIENT_IP}" python3 "$PATCHER" "$CFG" policy
 
 restore_base() { cp -a "$CFG.base" "$CFG"; systemctl restart vnm-agent || true; }
 
-systemctl restart vnm-agent; sleep 6
-if ! vnm lists update >/tmp/vnm-lists.log 2>&1 \
-   || journalctl -u vnm-agent --since "-30s" --no-pager 2>/dev/null | grep -Eqi 'unknown field|invalid config|config.*error'; then
-  cat /tmp/vnm-lists.log || true
-  journalctl -u vnm-agent --since "-30s" --no-pager | tail -n 15 || true
+try_variant() {
+  local v="$1" ts
+  cp -f "$CFG.base" "$CFG"
+  EXEMPT_IPS="${SSH_CLIENT_IP}" python3 "$PATCHER" "$CFG" policy "$v" || return 1
+  ts="$(date '+%Y-%m-%d %H:%M:%S')"
+  systemctl restart vnm-agent; sleep 6
+  if journalctl -u vnm-agent --since "$ts" --no-pager 2>/dev/null | grep -q 'config is invalid'; then
+    journalctl -u vnm-agent --since "$ts" --no-pager | grep 'config is invalid' | tail -1 | sed 's/.*"error"://' >&2
+    return 1
+  fi
+  timeout 300 vnm lists update >/tmp/vnm-lists.log 2>&1 || { tail -n 5 /tmp/vnm-lists.log >&2; return 1; }
+  return 0
+}
+
+applied=0
+for v in 1 2 3 4; do
+  log "Пробую вариант конфига #$v"
+  if try_variant "$v"; then applied=1; log "Конфиг принят (вариант #$v)"; break; fi
+  warn "Вариант #$v не принят"
+done
+if [[ $applied -ne 1 ]]; then
   restore_base
-  die "vnm не принял сгенерированный конфиг (схема lists/policy отличается от моих предположений). Откатил на базовый, режим observe. Пришлите вывод выше и $SRC_DIR/configs/vnm.yaml."
+  die "vnm не принял ни один вариант конфига. Откатил на базовый, режим observe. Пришлите ошибки выше."
 fi
-log "Конфиг принят"
 
 # ---------------------------------------------------------------- Ждём WARP
 log "Жду, пока WARP станет здоровым (до 2 минут)"
@@ -233,57 +280,33 @@ for _ in $(seq 1 60); do
 done
 [[ $ok -eq 1 ]] || { cat /tmp/vnm-doctor.log; die "vnm doctor не прошёл — WARP не поднялся. Режим observe, enforce не включал."; }
 
-# ---------------------------------------------------------------- Доп. защита: IPv6 и DNS клиентов
-mkdir -p /etc/vnm; : >"$EXTRA_NFT"
-if [[ -n "$AWG_IF" ]]; then
-  if [[ $HAS6 -eq 1 ]]; then
-    # Выходы WARP только IPv4: IPv6 от клиентов наружу не пускаем, иначе засветится v6-адрес VPS
-    cat >>"$EXTRA_NFT" <<EOF
+# ---------------------------------------------------------------- Доп. защита: IPv6
+# Выходы WARP только IPv4: IPv6 от клиентов наружу не пускаем, иначе засветится v6-адрес VPS.
+# (DNS клиентов на резолвер vnm перенаправляет сам vnm — отдельный редирект не нужен.)
+: >"$EXTRA_NFT"
+if [[ -n "$AWG_IF" && $HAS6 -eq 1 ]]; then
+  cat >>"$EXTRA_NFT" <<EOF
 table inet vnm_v6guard {
   chain fwd { type filter hook forward priority -10; policy accept;
     iifname "$AWG_IF" meta nfproto ipv6 drop }
 }
 EOF
-    log "IPv6 от клиентов $AWG_IF блокируется (клиенты уйдут на IPv4)"
-  fi
-  # Чтобы доменные списки работали, DNS клиентов должен идти через резолвер vnm (порт 5353)
-  if [[ -n "$AWG_IP" ]] && python3 - "$AWG_IP" <<'PY'
-import socket, sys
-q = b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x06github\x03com\x00\x00\x01\x00\x01'
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
-try:
-    s.sendto(q, (sys.argv[1], 5353)); d = s.recv(512)
-    sys.exit(0 if d[:2] == b'\x12\x34' and (d[3] & 15) == 0 else 1)
-except Exception:
-    sys.exit(1)
-PY
-  then
-    cat >>"$EXTRA_NFT" <<EOF
-table inet vnm_dns {
-  chain pre { type nat hook prerouting priority dstnat - 5; policy accept;
-    iifname "$AWG_IF" udp dport 53 redirect to :5353
-    iifname "$AWG_IF" tcp dport 53 redirect to :5353 }
-}
-EOF
-    log "DNS клиентов $AWG_IF перенаправлен на резолвер vnm (5353)"
-  else
-    warn "Резолвер vnm не отвечает на ${AWG_IP:-?}:5353 — DNS-редирект НЕ включён. Домены избранных тогда не определятся как избранные (пойдут через WARP). Проверьте 'vnm doctor' и фаервол."
-  fi
+  log "IPv6 от клиентов $AWG_IF блокируется (клиенты уйдут на IPv4)"
+elif [[ $HAS6 -eq 1 ]]; then
+  warn "У сервера есть IPv6, а интерфейс AWG не найден: IPv6 клиентов не заблокирован и может светить адрес VPS. Укажите --awg-if=ИМЯ."
 fi
 if [[ -s "$EXTRA_NFT" ]]; then
   cat >/etc/systemd/system/vnm-extra.service <<EOF
 [Unit]
-Description=vnm extra nftables rules (IPv6 guard, DNS redirect)
+Description=vnm extra nftables rules (IPv6 guard)
 After=network-online.target
 Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/nft delete table inet vnm_v6guard
-ExecStartPre=-/usr/sbin/nft delete table inet vnm_dns
 ExecStart=/usr/sbin/nft -f $EXTRA_NFT
 ExecStop=-/usr/sbin/nft delete table inet vnm_v6guard
-ExecStop=-/usr/sbin/nft delete table inet vnm_dns
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -305,8 +328,8 @@ sleep 8
 warp_on() { curl -4fsS --max-time 8 "$TRACE_URL" 2>/dev/null | grep -q '^warp=on'; }
 
 # Тест «как клиент»: одноразовый контейнер в той же docker-сети, что и AmneziaWG.
-# Его трафик идёт через мост и FORWARD, как трафик клиентов VPN. DNS 1.1.1.1 уходит
-# с моста и перехватывается редиректом на резолвер vnm.
+# Его трафик идёт через мост и FORWARD, как трафик клиентов VPN. DNS с моста vnm
+# сам перенаправляет на свой резолвер.
 CLIENT_TEST=0
 if [[ -n "$AWG_NET" ]]; then
   if docker pull -q curlimages/curl:latest >/dev/null 2>&1; then
@@ -340,7 +363,7 @@ fi
 
 # ---------------------------------------------------------------- Тест kill-switch (опционально)
 if [[ $TEST_KS -eq 1 ]]; then
-  WARP_IF="$(wg show interfaces 2>/dev/null | tr ' ' '\n' | grep -vx "${AWG_IF:-__none__}" | grep . | head -1 || true)"
+  WARP_IF="warp"; ip link show "$WARP_IF" >/dev/null 2>&1 || WARP_IF=""
   if [[ -z "$WARP_IF" ]]; then
     warn "Не нашёл интерфейс WARP, kill-switch тест пропущен."
   else
